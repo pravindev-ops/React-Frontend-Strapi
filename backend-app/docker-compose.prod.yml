@@ -3,7 +3,7 @@ services:
   strapi:
     image: asia-south1-docker.pkg.dev/gke-arena/preveen-repo/strapi-backend:latest
     restart: always
-    env_file: .env
+    env_file: .env-backend
     ports:
       - "1337:1337"
     volumes:
