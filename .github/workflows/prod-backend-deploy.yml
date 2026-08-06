@@ -89,14 +89,15 @@ jobs:
             type=raw,value=build-${{ github.run_number }}
             type=sha,format=short
             
-      # - name: Build and Push Backend
-      #   uses: docker/build-push-action@v5
-      #   with:
-      #     context: ./backend-app
-      #     push: true
-      #     tags: ${{ steps.meta.outputs.tags }}
+      - name: Build and Push Backend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend-app
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          
   deploy:
-#    needs: [build-backend]
+    needs: [build-backend]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
