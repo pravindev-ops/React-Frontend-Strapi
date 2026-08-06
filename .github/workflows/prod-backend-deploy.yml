@@ -1,0 +1,145 @@
+name: Build & Deploy To Prod-Backend-Server
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Environment'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: asia-south1
+  GAR_REPO: preveen-repo
+
+jobs:
+  validate-branch:
+      runs-on: ubuntu-latest
+      steps:
+        # Step 1: Validate that only approved branches can deploy to production
+        - name: Validate Branch for Production
+          if: ${{ github.event.inputs.environment == 'production' }}
+          run: |
+            ALLOWED_BRANCHES=("main-new")
+            CURRENT_BRANCH="${{ github.ref_name }}"
+            
+            echo "Target Environment: ${{ github.event.inputs.environment }}"
+            echo "Selected Branch: $CURRENT_BRANCH"
+            
+            # Check if the current branch is in the allowed list
+            if [[ ! " ${ALLOWED_BRANCHES[@]} " =~ " ${CURRENT_BRANCH} " ]]; then
+              echo "::error::Deployment failed! You cannot deploy the branch '$CURRENT_BRANCH' to the 'production' environment. Only ${ALLOWED_BRANCHES[*]} are allowed."
+              exit 1
+            fi
+  
+        # Step 2: Automatically check out the selected branch (no manual text input needed)
+        - name: Checkout Code
+          uses: actions/checkout@v4
+  
+        - name: Verify Checkout
+          run: |
+            echo "Successfully checked out branch: ${{ github.ref_name }}"
+            echo "Commit Hash: ${{ github.sha }}"
+            
+  build-backend:
+    name: Build Backend
+    needs: validate-branch
+
+    # if: |
+    #   needs.check-changes.outputs.frontend == 'true' ||
+    #   needs.check-changes.outputs.infra == 'true'
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Docker Login
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Docker Metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/strapi-backend
+          tags: |
+            type=raw,value=latest
+            type=raw,value=build-${{ github.run_number }}
+            type=sha,format=short
+            
+      - name: Build and Push Backend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend-app
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+
+#   deploy:
+#     needs: [build-backend]
+    # This runs if code changed OR if only Ansible/Docker-compose files changed
+    # if: |
+    #   always() && 
+    #   (needs.check-changes.outputs.backend == 'true' || 
+    #    needs.check-changes.outputs.frontend == 'true' || 
+    #    needs.check-changes.outputs.infra == 'true')
+    # runs-on: ubuntu-latest
+    # steps:
+    #   - uses: actions/checkout@v4
+
+    #   - id: auth
+    #     uses: google-github-actions/auth@v2
+    #     with:
+    #       workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+    #       service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    #   - name: Set up Cloud SDK
+    #     uses: google-github-actions/setup-gcloud@v2
+
+    #   - name: Prepare and Upload Deployment Package
+    #     run: |
+    #       mkdir -p deploy_pkg
+    #       cp -r ansible deploy_pkg/
+    #       cp docker-compose.yml deploy_pkg/
+
+    #       cat << 'EOF' > deploy_pkg/run_ansible.sh
+    #       #!/bin/bash
+    #       set -e
+    #       if ! command -v ansible-playbook &> /dev/null; then
+    #         sudo apt-get update && sudo apt-get install -y ansible
+    #       fi
+    #       cd /tmp/deploy_pkg/ansible
+    #       ansible-playbook -i inventory.ini deploy.yml \
+    #         -e "project_id=${{ env.PROJECT_ID }}" \
+    #         -e "region=${{ env.REGION }}" \
+    #         -e "gar_repo=${{ env.GAR_REPO }}"
+    #       EOF
+
+    #       tar -czf deploy.tar.gz deploy_pkg/
+
+    #       gcloud compute scp deploy.tar.gz prod-backend-thecollection:/tmp/deploy.tar.gz \
+    #         --zone=asia-south1-c --tunnel-through-iap --quiet
+
+    #   - name: Execute Deployment Script on VM
+    #     run: |
+    #       gcloud compute ssh prod-backend-thecollection \
+    #         --zone=asia-south1-c --tunnel-through-iap --quiet \
+    #         --command="cd /tmp && tar -xzf deploy.tar.gz && bash /tmp/deploy_pkg/run_ansible.sh"
