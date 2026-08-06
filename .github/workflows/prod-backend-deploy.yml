@@ -19,8 +19,8 @@ env:
   PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
   REGION: asia-south1
   GAR_REPO: preveen-repo
-  BACKEND_VM_NAME:
-  GCP_ZONE: 
+  BACKEND_VM_NAME: elastic-search
+  GCP_ZONE: asia-south1-a
   
 
 jobs:
