@@ -41,7 +41,7 @@
   vars:
     # Resolves dynamically to /opt/staging, /opt/frontend, or /opt/backend
     app_dir: "/opt/{{ service }}"
-    region: "us-central1" # Adjust to your GCP region
+    region: "asia-south1" # Adjust to your GCP region
 
     # DYNAMIC LIST: Determines which environment files to download
     env_files: >-
