@@ -38,6 +38,7 @@
   hosts: localhost
   become: yes
   gather_facts: no
+
   vars:
     # Resolves dynamically to /opt/staging, /opt/frontend, or /opt/backend
     app_dir: "/opt/{{ service }}"
@@ -62,7 +63,7 @@
         state: directory
         owner: ubuntu
         group: ubuntu
-        mode: '0755'
+        mode: "0755"
 
     # Creates and sets permissions for the uploads folder only on backend/staging
     - name: Create and Fix Strapi Upload Directory Permissions
@@ -71,21 +72,20 @@
         state: directory
         owner: "1000"
         group: "1000"
-        mode: '0775'
+        mode: "0775"
       when: service == 'backend' or service == 'staging'
 
     # ----------------------------------------------------
     # PHASE 2: COPY ENVIRONMENT FILES
     # ----------------------------------------------------
-    # Downloads only the files needed for the specified service
     - name: Download Environment Files from GCS
-      command: "gcloud storage cp {{ bucket }}/{{ item }} {{ app_dir }}/{{ item }}"
+      command: >
+        gcloud storage cp {{ bucket }}/{{ item }} {{ app_dir }}/{{ item }}
       loop: "{{ env_files }}"
 
     # ----------------------------------------------------
-    # PHASE 3: COPY CONFIGURATIONS (Using /tmp/deploy_pkg)
+    # PHASE 3: COPY CONFIGURATIONS
     # ----------------------------------------------------
-    # For Production: Copies the isolated production compose files
     - name: Copy Production Docker Compose File
       copy:
         src: "/tmp/deploy_pkg/{{ service }}/docker-compose.prod.yml"
@@ -93,10 +93,9 @@
         remote_src: yes
         owner: ubuntu
         group: ubuntu
-        mode: '0644'
+        mode: "0644"
       when: service != 'staging'
 
-    # For Staging: Copies the unified root compose file
     - name: Copy Staging Docker Compose File
       copy:
         src: "/tmp/deploy_pkg/docker-compose.yml"
@@ -104,7 +103,7 @@
         remote_src: yes
         owner: ubuntu
         group: ubuntu
-        mode: '0644'
+        mode: "0644"
       when: service == 'staging'
 
     # ----------------------------------------------------
@@ -114,19 +113,13 @@
       shell: |
         cd {{ app_dir }}
 
-        # 1. Login to GCP Registry
+        # Login to GCP Registry
         gcloud auth configure-docker {{ region }}-docker.pkg.dev --quiet
-        
-        # 2. Pull the latest images defined in the compose file
-        docker compose pull
-        
-        # 3. Restart with the new images
-        docker compose up -d --remove-orphans
 
-    - name: Prune old images
-      command: docker image prune -f
-        
-        # 3. Restart with the new images
+        # Pull latest images
+        docker compose pull
+
+        # Restart containers
         docker compose up -d --remove-orphans
 
     - name: Prune old images
