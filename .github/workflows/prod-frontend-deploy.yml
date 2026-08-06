@@ -130,7 +130,7 @@ jobs:
                 fi
                 cd /tmp/deploy_pkg/ansible
                 ansible-playbook -i inventory.ini deploy.yml \
-                  -e "service=backend" \
+                  -e "service=frontend" \
                   -e "bucket=gs://prod-env-bucket-315/frontend" \
                   -e "region=${{ env.REGION }}"
                 EOF
