@@ -1,35 +1,133 @@
-- name: Deploy Strapi and Frontend via IAP
+# - name: Deploy Strapi and Frontend via IAP
+#   hosts: localhost
+#   become: yes
+#   gather_facts: no
+#   tasks:
+#     - name: Create project folder
+#       file:
+#         path: /opt/my-app
+#         state: directory
+#         owner: ubuntu
+
+#     - name: Configure Docker Auth on VM
+#       shell: gcloud auth configure-docker {{ region }}-docker.pkg.dev --quiet
+
+#     - name: Create .env file
+#       copy:
+#         dest: /opt/my-app/.env
+#         content: |
+#           STRAPI_IMAGE={{ strapi_image }}
+#           DATABASE_HOST={{ db_host }}
+#           DATABASE_PASSWORD={{ db_password }}
+#           DATABASE_NAME=strapi
+#           DATABASE_USERNAME=strapi
+#           NODE_ENV=production
+
+#     - name: Copy docker-compose.yml
+#       copy:
+#         src: ../docker-compose.yml
+#         dest: /opt/my-app/docker-compose.yml
+
+#     - name: Pull and Start
+#       shell: |
+#         cd /opt/my-app
+#         docker compose pull
+#         docker compose up -d --remove-orphans
+
+- name: Local VM Deployment
   hosts: localhost
   become: yes
   gather_facts: no
+  vars:
+    # Resolves dynamically to /opt/staging, /opt/frontend, or /opt/backend
+    app_dir: "/opt/{{ service }}"
+    region: "us-central1" # Adjust to your GCP region
+
+    # DYNAMIC LIST: Determines which environment files to download
+    env_files: >-
+      {{
+        ['.env-frontend', '.env-backend'] if service == 'staging'
+        else ['.env-frontend'] if service == 'frontend'
+        else ['.env-backend'] if service == 'backend'
+        else []
+      }}
+
   tasks:
-    - name: Create project folder
+    # ----------------------------------------------------
+    # PHASE 1: DIRECTORY CREATION
+    # ----------------------------------------------------
+    - name: Create Base Directory
       file:
-        path: /opt/my-app
+        path: "{{ app_dir }}"
         state: directory
         owner: ubuntu
+        group: ubuntu
+        mode: '0755'
 
-    - name: Configure Docker Auth on VM
-      shell: gcloud auth configure-docker {{ region }}-docker.pkg.dev --quiet
+    # Creates and sets permissions for the uploads folder only on backend/staging
+    - name: Create and Fix Strapi Upload Directory Permissions
+      file:
+        path: "{{ app_dir }}/uploads"
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: '0775'
+      when: service == 'backend' or service == 'staging'
 
-    - name: Create .env file
+    # ----------------------------------------------------
+    # PHASE 2: COPY ENVIRONMENT FILES
+    # ----------------------------------------------------
+    # Downloads only the files needed for the specified service
+    - name: Download Environment Files from GCS
+      command: "gcloud storage cp {{ bucket }}/{{ item }} {{ app_dir }}/{{ item }}"
+      loop: "{{ env_files }}"
+
+    # ----------------------------------------------------
+    # PHASE 3: COPY CONFIGURATIONS (Using /tmp/deploy_pkg)
+    # ----------------------------------------------------
+    # For Production: Copies the isolated production compose files
+    - name: Copy Production Docker Compose File
       copy:
-        dest: /opt/my-app/.env
-        content: |
-          STRAPI_IMAGE={{ strapi_image }}
-          DATABASE_HOST={{ db_host }}
-          DATABASE_PASSWORD={{ db_password }}
-          DATABASE_NAME=strapi
-          DATABASE_USERNAME=strapi
-          NODE_ENV=production
+        src: "/tmp/deploy_pkg/{{ service }}/docker-compose.prod.yml"
+        dest: "{{ app_dir }}/docker-compose.yml"
+        remote_src: yes
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      when: service != 'staging'
 
-    - name: Copy docker-compose.yml
+    # For Staging: Copies the unified root compose file
+    - name: Copy Staging Docker Compose File
       copy:
-        src: ../docker-compose.yml
-        dest: /opt/my-app/docker-compose.yml
+        src: "/tmp/deploy_pkg/docker-compose.yml"
+        dest: "{{ app_dir }}/docker-compose.yml"
+        remote_src: yes
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      when: service == 'staging'
 
-    - name: Pull and Start
+    # ----------------------------------------------------
+    # PHASE 4: UPDATE AND RESTART
+    # ----------------------------------------------------
+    - name: Update and Restart Containers
       shell: |
-        cd /opt/my-app
+        cd {{ app_dir }}
+
+        # 1. Login to GCP Registry
+        gcloud auth configure-docker {{ region }}-docker.pkg.dev --quiet
+        
+        # 2. Pull the latest images defined in the compose file
         docker compose pull
+        
+        # 3. Restart with the new images
         docker compose up -d --remove-orphans
+
+    - name: Prune old images
+      command: docker image prune -f
+        
+        # 3. Restart with the new images
+        docker compose up -d --remove-orphans
+
+    - name: Prune old images
+      command: docker image prune -f
