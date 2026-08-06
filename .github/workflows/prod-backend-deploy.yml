@@ -19,6 +19,9 @@ env:
   PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
   REGION: asia-south1
   GAR_REPO: preveen-repo
+  BACKEND_VM_NAME:
+  GCP_ZONE: 
+  
 
 jobs:
   validate-branch:
@@ -92,54 +95,53 @@ jobs:
           context: ./backend-app
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+  deploy:
+    needs: [build-backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-#   deploy:
-#     needs: [build-backend]
-    # This runs if code changed OR if only Ansible/Docker-compose files changed
-    # if: |
-    #   always() && 
-    #   (needs.check-changes.outputs.backend == 'true' || 
-    #    needs.check-changes.outputs.frontend == 'true' || 
-    #    needs.check-changes.outputs.infra == 'true')
-    # runs-on: ubuntu-latest
-    # steps:
-    #   - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
 
-    #   - id: auth
-    #     uses: google-github-actions/auth@v2
-    #     with:
-    #       workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-    #       service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
 
-    #   - name: Set up Cloud SDK
-    #     uses: google-github-actions/setup-gcloud@v2
-
-    #   - name: Prepare and Upload Deployment Package
-    #     run: |
-    #       mkdir -p deploy_pkg
-    #       cp -r ansible deploy_pkg/
-    #       cp docker-compose.yml deploy_pkg/
-
-    #       cat << 'EOF' > deploy_pkg/run_ansible.sh
-    #       #!/bin/bash
-    #       set -e
-    #       if ! command -v ansible-playbook &> /dev/null; then
-    #         sudo apt-get update && sudo apt-get install -y ansible
-    #       fi
-    #       cd /tmp/deploy_pkg/ansible
-    #       ansible-playbook -i inventory.ini deploy.yml \
-    #         -e "project_id=${{ env.PROJECT_ID }}" \
-    #         -e "region=${{ env.REGION }}" \
-    #         -e "gar_repo=${{ env.GAR_REPO }}"
-    #       EOF
-
-    #       tar -czf deploy.tar.gz deploy_pkg/
-
-    #       gcloud compute scp deploy.tar.gz prod-backend-thecollection:/tmp/deploy.tar.gz \
-    #         --zone=asia-south1-c --tunnel-through-iap --quiet
-
-    #   - name: Execute Deployment Script on VM
-    #     run: |
-    #       gcloud compute ssh prod-backend-thecollection \
-    #         --zone=asia-south1-c --tunnel-through-iap --quiet \
-    #         --command="cd /tmp && tar -xzf deploy.tar.gz && bash /tmp/deploy_pkg/run_ansible.sh"
+      - name: Prepare and Upload Deployment Package
+        run: |
+                # 1. Create the package directory structure
+                mkdir -p deploy_pkg/backend
+                cp -r ansible deploy_pkg/
+                
+                # 2. Copy the production backend compose file to the 'backend' folder
+                # This aligns with the path expected by the playbook
+                cp backend-app/docker-compose.prod.yml deploy_pkg/backend/
+                
+                # 3. Create the remote execution script
+                cat << 'EOF' > deploy_pkg/run_ansible.sh
+                #!/bin/bash
+                set -e
+                if ! command -v ansible-playbook &> /dev/null; then
+                  sudo apt-get update && sudo apt-get install -y ansible
+                fi
+                cd /tmp/deploy_pkg/ansible
+                ansible-playbook -i inventory.ini deploy.yml \
+                  -e "service=backend" \
+                  -e "bucket=gs://prod-env-bucket-315" \
+                  -e "region=${{ env.REGION }}"
+                EOF
+                # 4. Pack the files
+                 tar -czf deploy.tar.gz deploy_pkg/
+                # 5. Upload to the production Backend VM via IAP
+                gcloud compute scp deploy.tar.gz ${{ env.BACKEND_VM_NAME }}:/tmp/deploy.tar.gz \
+                  --zone=${{ env.GCP_ZONE }} --tunnel-through-iap --quiet
+      
+      - name: Execute Deployment Script on Backend VM
+        run: |
+                # SSH into the production Backend VM and execute the Ansible deployment
+                gcloud compute ssh ${{ env.BACKEND_VM_NAME }} \
+                  --zone=${{ env.GCP_ZONE }} --tunnel-through-iap --quiet \
+                  --command="cd /tmp && tar -xzf deploy.tar.gz && bash /tmp/deploy_pkg/run_ansible.sh"
