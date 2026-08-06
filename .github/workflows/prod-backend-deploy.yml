@@ -130,7 +130,7 @@ jobs:
                 cd /tmp/deploy_pkg/ansible
                 ansible-playbook -i inventory.ini deploy.yml \
                   -e "service=backend" \
-                  -e "bucket=gs://prod-env-bucket-315" \
+                  -e "bucket=gs://prod-env-bucket-315/backend" \
                   -e "region=${{ env.REGION }}"
                 EOF
                 # 4. Pack the files
