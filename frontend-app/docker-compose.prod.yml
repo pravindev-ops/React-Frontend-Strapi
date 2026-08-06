@@ -1,0 +1,9 @@
+services:
+  frontend:
+    image: asia-south1-docker.pkg.dev/gke-arena/preveen-repo/frontend:latest
+    restart: always
+    env_file: .env-frontend
+    ports:
+      - "80:3000"
+    environment:
+      - BACKEND_URL=http://${VM_IP}:1337
