@@ -1,0 +1,475 @@
+name: Build & Deploy - Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_to_deploy:
+        description: 'Service to Build & Deploy'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - frontend
+          - backend
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thecollection-production
+  cancel-in-progress: false
+
+env:
+  REGION: asia-south1
+  GAR_REPO: the-collection-prod
+  SOURCE_BRANCH: prod-gcp
+
+jobs:
+
+  # ====================================================
+  # JOB 1: VALIDATE AND DETECT CHANGES
+  # ====================================================
+
+  check-changes:
+    name: Detect Application Changes
+    runs-on: ubuntu-latest
+
+    environment: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      VM_NAME: ${{ vars.VM_NAME }}
+      VM_ZONE: ${{ vars.VM_ZONE }}
+
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend_hash: ${{ steps.filter.outputs.backend_hash }}
+      frontend_hash: ${{ steps.filter.outputs.frontend_hash }}
+      infra_hash: ${{ steps.filter.outputs.infra_hash }}
+      source_sha: ${{ steps.filter.outputs.source_sha }}
+
+    steps:
+      - name: Validate Workflow Branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Run this workflow from main branch only"
+            exit 1
+          fi
+
+      - name: Checkout Production Source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/prod-gcp
+          persist-credentials: false
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Detect Changed Components
+        id: filter
+        env:
+          SERVICE: ${{ inputs.service_to_deploy }}
+        run: |
+          set -euo pipefail
+
+          SOURCE_SHA=$(git rev-parse HEAD)
+          BACKEND_HASH=$(git rev-parse HEAD:backend)
+          FRONTEND_HASH=$(git rev-parse HEAD:frontend)
+
+          INFRA_HASH=$(git ls-tree HEAD \
+            ansible docker-compose.yml \
+            | sha256sum | cut -d' ' -f1)
+
+          # Read previous successful deployment state
+          PREVIOUS=$(gcloud compute ssh "$VM_NAME" \
+            --project="$PROJECT_ID" \
+            --zone="$VM_ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --command='
+              for component in backend frontend infra; do
+                file="$HOME/.thecollection-deployment/$component"
+                value="missing"
+
+                if [ -f "$file" ]; then
+                  value=$(cat "$file") || exit 1
+                fi
+
+                echo "$component=$value"
+              done
+            ')
+
+          OLD_BACKEND=$(echo "$PREVIOUS" | sed -n 's/^backend=//p')
+          OLD_FRONTEND=$(echo "$PREVIOUS" | sed -n 's/^frontend=//p')
+          OLD_INFRA=$(echo "$PREVIOUS" | sed -n 's/^infra=//p')
+
+          BACKEND=false
+          FRONTEND=false
+
+          case "$SERVICE" in
+            auto)
+              if [[ "$BACKEND_HASH" != "$OLD_BACKEND" ]]; then
+                BACKEND=true
+              fi
+
+              if [[ "$FRONTEND_HASH" != "$OLD_FRONTEND" ]]; then
+                FRONTEND=true
+              fi
+
+              # For the initial implementation,
+              # infrastructure changes trigger both builds.
+              if [[ "$INFRA_HASH" != "$OLD_INFRA" ]]; then
+                BACKEND=true
+                FRONTEND=true
+              fi
+              ;;
+
+            backend)
+              BACKEND=true
+              ;;
+
+            frontend)
+              FRONTEND=true
+              ;;
+
+            all)
+              BACKEND=true
+              FRONTEND=true
+              ;;
+
+            *)
+              echo "::error::Invalid service selection"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "backend=$BACKEND"
+            echo "frontend=$FRONTEND"
+            echo "backend_hash=$BACKEND_HASH"
+            echo "frontend_hash=$FRONTEND_HASH"
+            echo "infra_hash=$INFRA_HASH"
+            echo "source_sha=$SOURCE_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Production Deployment Plan"
+            echo "- Source Branch: $SOURCE_BRANCH"
+            echo "- Source Commit: $SOURCE_SHA"
+            echo "- Build Backend: $BACKEND"
+            echo "- Build Frontend: $FRONTEND"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+  # ====================================================
+  # JOB 2: BUILD BACKEND
+  # ====================================================
+
+  build-backend:
+    name: Build Backend
+    needs: check-changes
+
+    if: needs.check-changes.outputs.backend == 'true'
+
+    runs-on: ubuntu-latest
+    environment: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-changes.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Authenticate to GCP
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Docker Login
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and Push Backend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/strapi-backend:latest
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/strapi-backend:${{ needs.check-changes.outputs.source_sha }}
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/strapi-backend:build-${{ github.run_number }}-${{ github.run_attempt }}
+          cache-from: type=gha,scope=prod-backend
+          cache-to: type=gha,mode=max,scope=prod-backend
+
+
+  # ====================================================
+  # JOB 3: BUILD FRONTEND
+  # ====================================================
+
+  build-frontend:
+    name: Build Frontend
+    needs: check-changes
+
+    if: needs.check-changes.outputs.frontend == 'true'
+
+    runs-on: ubuntu-latest
+    environment: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-changes.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Authenticate to GCP
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Docker Login
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and Push Frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/frontend:latest
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/frontend:${{ needs.check-changes.outputs.source_sha }}
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/frontend:build-${{ github.run_number }}-${{ github.run_attempt }}
+          build-args: |
+            NEXT_PUBLIC_SITE_URL=${{ secrets.NEXT_PUBLIC_SITE_URL }}
+            NEXT_PUBLIC_STRAPI_URL=${{ secrets.NEXT_PUBLIC_STRAPI_URL }}
+            STRAPI_URL=${{ secrets.STRAPI_URL }}
+          cache-from: type=gha,scope=prod-frontend
+          cache-to: type=gha,mode=max,scope=prod-frontend
+
+
+  # ====================================================
+  # JOB 4: DEPLOY USING ANSIBLE
+  # ====================================================
+
+  deploy:
+    name: Deploy to Production VM
+    needs: [check-changes, build-backend, build-frontend]
+
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.check-changes.result == 'success' &&
+      (needs.build-backend.result == 'success' ||
+       needs.build-backend.result == 'skipped') &&
+      (needs.build-frontend.result == 'success' ||
+       needs.build-frontend.result == 'skipped') &&
+      (needs.check-changes.outputs.backend == 'true' ||
+       needs.check-changes.outputs.frontend == 'true')
+
+    runs-on: ubuntu-latest
+    environment: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      VM_NAME: ${{ vars.VM_NAME }}
+      VM_ZONE: ${{ vars.VM_ZONE }}
+      ENV_BUCKET: ${{ vars.ENV_BUCKET }}
+
+      DEPLOY_BACKEND: ${{ needs.check-changes.outputs.backend }}
+      DEPLOY_FRONTEND: ${{ needs.check-changes.outputs.frontend }}
+
+      BACKEND_HASH: ${{ needs.check-changes.outputs.backend_hash }}
+      FRONTEND_HASH: ${{ needs.check-changes.outputs.frontend_hash }}
+      INFRA_HASH: ${{ needs.check-changes.outputs.infra_hash }}
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-changes.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Determine Deployment Target
+        id: target
+        run: |
+          if [[ "$DEPLOY_BACKEND" == "true" &&
+                "$DEPLOY_FRONTEND" == "true" ]]; then
+            TARGET=all
+
+          elif [[ "$DEPLOY_BACKEND" == "true" ]]; then
+            TARGET=backend
+
+          else
+            TARGET=frontend
+          fi
+
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "Deployment Target: $TARGET"
+
+      - name: Prepare Deployment Package
+        env:
+          DEPLOY_TARGET: ${{ steps.target.outputs.target }}
+        run: |
+          set -euo pipefail
+
+          : "${ENV_BUCKET:?ENV_BUCKET is not configured}"
+
+          mkdir -p deploy_pkg
+          cp -r ansible deploy_pkg/
+          cp docker-compose.yml deploy_pkg/
+
+          jq -n \
+            --arg environment "prod" \
+            --arg bucket "$ENV_BUCKET" \
+            --arg region "$REGION" \
+            --arg target "$DEPLOY_TARGET" \
+            '{
+              environment: $environment,
+              bucket: $bucket,
+              region: $region,
+              deploy_target: $target
+            }' > deploy_pkg/deploy-vars.json
+
+          cat << 'EOF' > deploy_pkg/run_ansible.sh
+          #!/bin/bash
+          set -euo pipefail
+
+          if ! command -v ansible-playbook &>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ansible
+          fi
+
+          cd "$(dirname "$0")/ansible"
+
+          ansible-playbook -i inventory.ini deploy.yaml \
+            -e @../deploy-vars.json
+          EOF
+
+          tar -czf deploy.tar.gz deploy_pkg/
+
+      - name: Upload Deployment Package
+        run: |
+          gcloud compute scp deploy.tar.gz \
+            "$VM_NAME:/tmp/deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" \
+            --project="$PROJECT_ID" \
+            --zone="$VM_ZONE" \
+            --tunnel-through-iap \
+            --quiet
+
+      - name: Execute Ansible Deployment
+        run: |
+          gcloud compute ssh "$VM_NAME" \
+            --project="$PROJECT_ID" \
+            --zone="$VM_ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --command="
+              set -e
+
+              WORKDIR=\$(mktemp -d)
+
+              trap 'rm -rf \"\$WORKDIR\" /tmp/deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz' EXIT
+
+              tar -xzf /tmp/deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz \
+                -C \"\$WORKDIR\"
+
+              bash \"\$WORKDIR/deploy_pkg/run_ansible.sh\"
+            "
+
+      - name: Record Successful Deployment
+        run: |
+          gcloud compute ssh "$VM_NAME" \
+            --project="$PROJECT_ID" \
+            --zone="$VM_ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --command="
+              set -e
+
+              STATE_DIR=\"\$HOME/.thecollection-deployment\"
+              mkdir -p \"\$STATE_DIR\"
+
+              if [ '$DEPLOY_BACKEND' = 'true' ]; then
+                echo '$BACKEND_HASH' > \"\$STATE_DIR/backend\"
+              fi
+
+              if [ '$DEPLOY_FRONTEND' = 'true' ]; then
+                echo '$FRONTEND_HASH' > \"\$STATE_DIR/frontend\"
+              fi
+
+              if [ '$DEPLOY_BACKEND' = 'true' ] &&
+                 [ '$DEPLOY_FRONTEND' = 'true' ]; then
+                echo '$INFRA_HASH' > \"\$STATE_DIR/infra\"
+              fi
+            "
+
+      - name: Deployment Summary
+        run: |
+          {
+            echo "## Production Deployment Successful"
+            echo "- VM: $VM_NAME"
+            echo "- Backend deployed: $DEPLOY_BACKEND"
+            echo "- Frontend deployed: $DEPLOY_FRONTEND"
+            echo "- Directory: /opt/prod-app"
+            echo "- Source: ${{ needs.check-changes.outputs.source_sha }}"
+          } >> "$GITHUB_STEP_SUMMARY"
