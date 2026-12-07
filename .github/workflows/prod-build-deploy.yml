@@ -1,8 +1,14 @@
-name: Build & Deploy - Production
-
 on:
   workflow_dispatch:
     inputs:
+      source_branch:
+        description: 'Application Source Branch'
+        required: true
+        default: 'prod-gcp'
+        type: choice
+        options:
+          - prod-gcp
+
       service_to_deploy:
         description: 'Service to Build & Deploy'
         required: true
